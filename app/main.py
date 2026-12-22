@@ -1,15 +1,33 @@
 import os
+from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import Field
 
-from app.models import Error, NewOrder, Order, OrderStatus, OrderSummary
+from app.models import Error, NewOrder, Order, OrderStatus, OrderSummary, TopCustomer
 from app.store import OrderNotCancellable, OrderNotFound, OrderStore
 
 # The browser UI's origins. Override with ORDERS_UI_ORIGINS (comma-separated) outside local development.
 DEFAULT_UI_ORIGINS = "http://localhost:8080,http://127.0.0.1:8080"
 
 NOT_FOUND = {404: {"model": Error, "description": "No such order"}}
+LIMIT_ERROR = "limit must be an integer from 1 through 50 inclusive."
+
+
+def _top_customers_limit(values: list[str]) -> int:
+    if not values:
+        return 5
+    if len(values) != 1 or not values[0] or any(c < "0" or c > "9" for c in values[0]):
+        raise HTTPException(422, LIMIT_ERROR)
+    significant = values[0].lstrip("0")
+    # Bound conversion even for query values longer than Python's integer conversion limit.
+    if not significant or len(significant) > 2:
+        raise HTTPException(422, LIMIT_ERROR)
+    limit = int(significant)
+    if limit > 50:
+        raise HTTPException(422, LIMIT_ERROR)
+    return limit
 
 
 def create_app(store: OrderStore | None = None) -> FastAPI:
@@ -27,6 +45,35 @@ def create_app(store: OrderStore | None = None) -> FastAPI:
     @app.get("/orders/summary", response_model=OrderSummary, summary="Summarize the order book")
     def order_summary() -> OrderSummary:
         return orders.summary()
+
+    @app.get(
+        "/orders/top-customers",
+        response_model=Annotated[list[TopCustomer], Field(max_length=50)],
+        summary="Rank customers by non-cancelled order value",
+        description=(
+            "Read-only report for the synthetic-data sandbox. Cancelled orders are excluded. "
+            "Names group by NFC(NFD(customer_name).casefold()), without trimming or locale rules. "
+            "Display the latest order's original spelling, breaking timestamp ties by Unicode code-point order. "
+            "Rank by descending stored total cents, then ascending grouping key, before applying limit."
+        ),
+        responses={422: {"model": Error, "description": LIMIT_ERROR,
+                         "content": {"application/json": {"example": {"detail": LIMIT_ERROR}}}}},
+        openapi_extra={"parameters": [{
+            "name": "limit",
+            "in": "query",
+            "required": False,
+            "description": (
+                "Defaults to 5 only when absent. Supply exactly one decoded nonempty ASCII-digit value "
+                "from 1 through 50 inclusive; leading zeros are accepted (e.g. 00010 or %30%31). "
+                "Repeated limit keys, empty values, signs, whitespace and non-ASCII digits are rejected with 422."
+            ),
+            "schema": {"type": "string", "default": "5",
+                       "pattern": r"^0*(?:[1-9]|[1-4][0-9]|50)(?![\s\S])"},
+        }]},
+    )
+    def top_customers(request: Request) -> list[TopCustomer]:
+        limit = _top_customers_limit(request.query_params.getlist("limit"))
+        return orders.top_customers(limit)
 
     @app.get("/orders/{order_id}", response_model=Order, responses=NOT_FOUND, summary="Get one order")
     def get_order(order_id: str) -> Order:

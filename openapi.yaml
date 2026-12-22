@@ -75,6 +75,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OrderSummary'
+  /orders/top-customers:
+    get:
+      summary: Rank customers by non-cancelled order value
+      description: Read-only report for the synthetic-data sandbox. Cancelled orders
+        are excluded. Names group by NFC(NFD(customer_name).casefold()), without trimming
+        or locale rules. Display the latest order's original spelling, breaking timestamp
+        ties by Unicode code-point order. Rank by descending stored total cents, then
+        ascending grouping key, before applying limit.
+      operationId: top_customers_orders_top_customers_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TopCustomer'
+                maxItems: 50
+                title: Response Top Customers Orders Top Customers Get
+        '422':
+          description: limit must be an integer from 1 through 50 inclusive.
+          content:
+            application/json:
+              example:
+                detail: limit must be an integer from 1 through 50 inclusive.
+              schema:
+                $ref: '#/components/schemas/Error'
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        description: Defaults to 5 only when absent. Supply exactly one decoded nonempty
+          ASCII-digit value from 1 through 50 inclusive; leading zeros are accepted
+          (e.g. 00010 or %30%31). Repeated limit keys, empty values, signs, whitespace
+          and non-ASCII digits are rejected with 422.
+        schema:
+          type: string
+          default: '5'
+          pattern: ^0*(?:[1-9]|[1-4][0-9]|50)(?![\s\S])
   /orders/{order_id}:
     get:
       summary: Get one order
@@ -286,6 +326,23 @@ components:
       - counts
       - total_value_cents
       title: OrderSummary
+    TopCustomer:
+      properties:
+        customer_name:
+          type: string
+          title: Customer Name
+        order_count:
+          type: integer
+          title: Order Count
+        total_value_cents:
+          type: integer
+          title: Total Value Cents
+      type: object
+      required:
+      - customer_name
+      - order_count
+      - total_value_cents
+      title: TopCustomer
     ValidationError:
       properties:
         loc:

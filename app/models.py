@@ -49,3 +49,9 @@ class OrderSummary(BaseModel):
 
 class Error(BaseModel):
     detail: str
+
+
+class TopCustomer(BaseModel):
+    customer_name: str
+    order_count: int
+    total_value_cents: int
