@@ -31,6 +31,11 @@ def _top_customers_limit(values: list[str]) -> int:
 
 
 def create_app(store: OrderStore | None = None) -> FastAPI:
+    """Enable the report only with ORDERS_SYNTHETIC_SANDBOX=1 in a synthetic-data sandbox.
+
+    Export its contract and run report tests with the same explicit deployment
+    setting. Unset or other values leave the report unregistered and undocumented.
+    """
     app = FastAPI(title="Orders API", version="1.1.0", description="Orders for the demo shop.")
     origins = os.environ.get("ORDERS_UI_ORIGINS", DEFAULT_UI_ORIGINS).split(",")
     app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST"], allow_headers=["*"])
@@ -46,34 +51,36 @@ def create_app(store: OrderStore | None = None) -> FastAPI:
     def order_summary() -> OrderSummary:
         return orders.summary()
 
-    @app.get(
-        "/orders/top-customers",
-        response_model=Annotated[list[TopCustomer], Field(max_length=50)],
-        summary="Rank customers by non-cancelled order value",
-        description=(
-            "Read-only report for the synthetic-data sandbox. Cancelled orders are excluded. "
-            "Names group by NFC(NFD(customer_name).casefold()), without trimming or locale rules. "
-            "Display the latest order's original spelling, breaking timestamp ties by Unicode code-point order. "
-            "Rank by descending stored total cents, then ascending grouping key, before applying limit."
-        ),
-        responses={422: {"model": Error, "description": LIMIT_ERROR,
-                         "content": {"application/json": {"example": {"detail": LIMIT_ERROR}}}}},
-        openapi_extra={"parameters": [{
-            "name": "limit",
-            "in": "query",
-            "required": False,
-            "description": (
-                "Defaults to 5 only when absent. Supply exactly one decoded nonempty ASCII-digit value "
-                "from 1 through 50 inclusive; leading zeros are accepted (e.g. 00010 or %30%31). "
-                "Repeated limit keys, empty values, signs, whitespace and non-ASCII digits are rejected with 422."
+    if os.environ.get("ORDERS_SYNTHETIC_SANDBOX") == "1":
+        @app.get(
+            "/orders/top-customers",
+            response_model=Annotated[list[TopCustomer], Field(max_length=50)],
+            summary="Rank customers by non-cancelled order value",
+            description=(
+                "Read-only report enabled only by ORDERS_SYNTHETIC_SANDBOX=1 in the synthetic-data sandbox; "
+                "disabled by default. Cancelled orders are excluded. "
+                "Names group by NFC(NFD(customer_name).casefold()), without trimming or locale rules. "
+                "Display the latest order's original spelling, breaking timestamp ties by Unicode code-point order. "
+                "Rank by descending stored total cents, then ascending grouping key, before applying limit."
             ),
-            "schema": {"type": "string", "default": "5",
-                       "pattern": r"^0*(?:[1-9]|[1-4][0-9]|50)(?![\s\S])"},
-        }]},
-    )
-    def top_customers(request: Request) -> list[TopCustomer]:
-        limit = _top_customers_limit(request.query_params.getlist("limit"))
-        return orders.top_customers(limit)
+            responses={422: {"model": Error, "description": LIMIT_ERROR,
+                             "content": {"application/json": {"example": {"detail": LIMIT_ERROR}}}}},
+            openapi_extra={"parameters": [{
+                "name": "limit",
+                "in": "query",
+                "required": False,
+                "description": (
+                    "Defaults to 5 only when absent. Supply exactly one decoded nonempty ASCII-digit value "
+                    "from 1 through 50 inclusive; leading zeros are accepted (e.g. 00010 or %30%31). "
+                    "Repeated limit keys, empty values, signs, whitespace and non-ASCII digits are rejected with 422."
+                ),
+                "schema": {"type": "string", "default": "5",
+                           "pattern": r"^0*(?:[1-9]|[1-4][0-9]|50)(?![\s\S])"},
+            }]},
+        )
+        def top_customers(request: Request) -> list[TopCustomer]:
+            limit = _top_customers_limit(request.query_params.getlist("limit"))
+            return orders.top_customers(limit)
 
     @app.get("/orders/{order_id}", response_model=Order, responses=NOT_FOUND, summary="Get one order")
     def get_order(order_id: str) -> Order:

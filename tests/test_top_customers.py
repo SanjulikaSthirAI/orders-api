@@ -1,4 +1,10 @@
-"""US-1 edge cases supplementing the immutable acceptance tests."""
+"""US-1 deployment boundary and edge cases supplementing the locked tests.
+
+Run the full suite in the explicit sandbox deployment configuration:
+    ORDERS_SYNTHETIC_SANDBOX=1 pytest -q --import-mode=importlib
+Importlib mode supports the planned filename shared by a locked test module.
+The boundary tests below independently remove or override that configuration.
+"""
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, tzinfo
@@ -15,9 +21,75 @@ NOW = datetime(2026, 11, 5, 10, tzinfo=UTC)
 ITEM = OrderItem(sku="SYNTHETIC", name="Synthetic item", quantity=1, unit_price_cents=1)
 
 
+@pytest.fixture(autouse=True)
+def synthetic_sandbox_configuration(monkeypatch):
+    monkeypatch.setenv("ORDERS_SYNTHETIC_SANDBOX", "1")
+
+
 def order(number, name, cents=100, created=NOW):
     return Order(id=f"ORD-{number}", customer_name=name, items=[ITEM], total_cents=cents,
                  status="placed", created_at=created)
+
+
+@pytest.mark.parametrize("configuration", [None, "", "0", "true", "yes", "production", " 1", "1 "])
+def test_US1_AC_1_1_default_or_unrecognized_deployment_does_not_register_report(monkeypatch, configuration):
+    if configuration is None:
+        monkeypatch.delenv("ORDERS_SYNTHETIC_SANDBOX", raising=False)
+    else:
+        monkeypatch.setenv("ORDERS_SYNTHETIC_SANDBOX", configuration)
+
+    class NoReportStore(OrderStore):
+        def top_customers(self, limit):
+            pytest.fail("Disabled deployment read customer report data")
+
+    app = create_app(NoReportStore(orders=[order(2001, "Synthetic customer")]))
+    assert all(route.path != "/orders/top-customers" for route in app.routes)
+    assert "/orders/top-customers" not in app.openapi()["paths"]
+    assert "TopCustomer" not in app.openapi()["components"]["schemas"]
+    with TestClient(app) as client:
+        for query in ("", "?limit=1", "?limit=abc", "?limit=1&limit=2"):
+            assert client.get("/orders/top-customers" + query).status_code == 404
+
+
+def test_US1_AC_1_1_explicit_synthetic_sandbox_registers_report_and_preserves_existing_contracts(monkeypatch):
+    store = OrderStore(orders=[order(2001, "Synthetic customer")])
+    monkeypatch.delenv("ORDERS_SYNTHETIC_SANDBOX", raising=False)
+    default_app = create_app(store)
+    baseline_paths = default_app.openapi()["paths"]
+    baseline_schemas = default_app.openapi()["components"]["schemas"]
+    monkeypatch.setenv("ORDERS_SYNTHETIC_SANDBOX", "1")
+    sandbox_app = create_app(store)
+    sandbox_contract = sandbox_app.openapi()
+    assert set(sandbox_contract["paths"]) == {*baseline_paths, "/orders/top-customers"}
+    for path, operations in baseline_paths.items():
+        assert sandbox_contract["paths"][path] == operations
+    for name, schema in baseline_schemas.items():
+        assert sandbox_contract["components"]["schemas"][name] == schema
+    with TestClient(default_app) as default, TestClient(sandbox_app) as sandbox:
+        assert default.get("/orders/top-customers").status_code == 404
+        report = sandbox.get("/orders/top-customers")
+        assert report.status_code == 200
+        assert report.json() == [{"customer_name": "Synthetic customer", "order_count": 1, "total_value_cents": 100}]
+        for path in ("/orders", "/orders/summary", "/orders/ORD-2001"):
+            before = default.get(path)
+            after = sandbox.get(path)
+            assert before.status_code == after.status_code == 200
+            assert before.json() == after.json()
+
+
+@pytest.mark.parametrize("configuration", [None, "1"])
+def test_US1_AC_1_1_deployment_configuration_preserves_placement_and_cancellation(monkeypatch, configuration):
+    if configuration is None:
+        monkeypatch.delenv("ORDERS_SYNTHETIC_SANDBOX", raising=False)
+    else:
+        monkeypatch.setenv("ORDERS_SYNTHETIC_SANDBOX", configuration)
+    client = TestClient(create_app(OrderStore(orders=[], clock=lambda: NOW)))
+    placed = client.post("/orders", json={"customer_name": "Synthetic customer", "items": [ITEM.model_dump()]})
+    assert placed.status_code == 201
+    assert placed.json()["id"] == "ORD-1001"
+    cancelled = client.post("/orders/ORD-1001/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "cancelled"
 
 
 def test_US1_AC_1_1_decomposes_before_casefolding_combining_marks():

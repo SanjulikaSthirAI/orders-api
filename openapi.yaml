@@ -78,11 +78,12 @@ paths:
   /orders/top-customers:
     get:
       summary: Rank customers by non-cancelled order value
-      description: Read-only report for the synthetic-data sandbox. Cancelled orders
-        are excluded. Names group by NFC(NFD(customer_name).casefold()), without trimming
-        or locale rules. Display the latest order's original spelling, breaking timestamp
-        ties by Unicode code-point order. Rank by descending stored total cents, then
-        ascending grouping key, before applying limit.
+      description: Read-only report enabled only by ORDERS_SYNTHETIC_SANDBOX=1 in
+        the synthetic-data sandbox; disabled by default. Cancelled orders are excluded.
+        Names group by NFC(NFD(customer_name).casefold()), without trimming or locale
+        rules. Display the latest order's original spelling, breaking timestamp ties
+        by Unicode code-point order. Rank by descending stored total cents, then ascending
+        grouping key, before applying limit.
       operationId: top_customers_orders_top_customers_get
       responses:
         '200':
