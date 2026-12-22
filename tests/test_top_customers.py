@@ -1,9 +1,8 @@
 """US-1 deployment boundary and edge cases supplementing the locked tests.
 
-Run the full suite in the explicit sandbox deployment configuration:
-    ORDERS_SYNTHETIC_SANDBOX=1 pytest -q --import-mode=importlib
-Importlib mode supports the planned filename shared by a locked test module.
+The shared test fixture explicitly enables the synthetic sandbox for each test.
 The boundary tests below independently remove or override that configuration.
+Run the full suite with the repository's standard command: pytest -q.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -19,11 +18,6 @@ from app.store import OrderStore
 
 NOW = datetime(2026, 11, 5, 10, tzinfo=UTC)
 ITEM = OrderItem(sku="SYNTHETIC", name="Synthetic item", quantity=1, unit_price_cents=1)
-
-
-@pytest.fixture(autouse=True)
-def synthetic_sandbox_configuration(monkeypatch):
-    monkeypatch.setenv("ORDERS_SYNTHETIC_SANDBOX", "1")
 
 
 def order(number, name, cents=100, created=NOW):

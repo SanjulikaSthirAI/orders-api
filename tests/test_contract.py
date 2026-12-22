@@ -5,14 +5,14 @@ from pathlib import Path
 
 import yaml
 
-from app.main import app
+from app.main import create_app
 
 CONTRACT = Path(__file__).resolve().parent.parent / "openapi.yaml"
 
 
 def test_openapi_yaml_matches_the_app():
     committed = yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))
-    assert committed == app.openapi(), "openapi.yaml is out of date; run python scripts/export_openapi.py"
+    assert committed == create_app().openapi(), "openapi.yaml is out of date; run python scripts/export_openapi.py"
 
 
 def test_the_contract_lists_the_published_operations():
