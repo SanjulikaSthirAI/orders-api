@@ -32,31 +32,73 @@ def parse_ref(ref: str) -> tuple[str, str] | None:
     return (m.group(1), m.group(2)) if m else None
 
 
-def select(intent_id: str, order: list[str], story_id: str) -> dict:
-    """Same rule as the orchestrator's locked_tests.select_for_story: run this story and the earlier ones; exclude the
-    later ones and the functional tests, with a reason each."""
+def select(intent_id: str, order: list[str], story_id: str, deps: dict[str, list[str]] | None = None) -> dict:
+    """Same rule as the orchestrator's locked_tests.select_for_story: run this story's tests and those of the stories
+    it depends on (the plan's `after`, transitively), which are merged before it starts. A story built in parallel
+    isn't merged yet, so its tests don't run here. Without `deps`: every story before it in the build order. The
+    rest, and the functional tests, are excluded with a reason each."""
     if story_id not in order:
         raise ValueError(f"{story_id} is not in the plan")
-    i = order.index(story_id)
     root = f"tests/locked/{intent_id}"
-    excluded = [{"dir": f"{root}/{sid}/", "story": sid, "reason": f"not built yet (planned after {story_id})"}
-                for sid in order[i + 1:]]
+
+    def PREFIX(sid):  # noqa: N802 - mirrors locked_tests.story_prefix
+        return f"{root}/{sid}/"
+
+    i = order.index(story_id)
+    need = _needed(deps, story_id) if deps is not None else set(order[:i])
+    run, excluded = [], []
+    for j, sid in enumerate(order):
+        if sid == story_id or sid in need:
+            run.append(PREFIX(sid))
+        elif j > i:
+            excluded.append({"dir": PREFIX(sid), "story": sid, "reason": f"not built yet (planned after {story_id})"})
+        else:
+            excluded.append({"dir": PREFIX(sid), "story": sid,
+                             "reason": f"not a dependency of {story_id} (built in parallel): its own CI and the "
+                                       "feature branch's CI run it"})
     excluded.append({"dir": f"{root}/functional/", "story": None,
                      "reason": "functional tests run at intent level, not in story CI"})
-    return {"run": [f"{root}/{sid}/" for sid in order[: i + 1]], "excluded": excluded}
+    return {"run": run, "excluded": excluded}
+
+def _needed(deps: dict[str, list[str]], story_id: str) -> set[str]:
+    """The stories `story_id` depends on, directly or through others (the plan's `after`)."""
+    out, todo = set(), list(deps.get(story_id) or [])
+    while todo:
+        sid = todo.pop()
+        if sid not in out:
+            out.add(sid)
+            todo.extend(deps.get(sid) or [])
+    return out
 
 
-def plan_order(intent_id: str, get) -> list[str]:
+
+def plan_order(intent_id: str, get, env: dict | None = None) -> list[str]:
+    return [s["id"] for s in plan_stories(intent_id, get, env)]
+
+
+def plan_deps(stories: list[dict]) -> dict[str, list[str]] | None:
+    """{story: the stories it waits for}, from `after` and `depends_on`; None for a plan without either."""
+    if not any("after" in s or "depends_on" in s for s in stories):
+        return None
+    return {s["id"]: sorted(set(s.get("after") or []) | set(s.get("depends_on") or [])) for s in stories}
+
+
+def plan_stories(intent_id: str, get, env: dict | None = None) -> list[dict]:
     """The story IDs in build order, from the intent's plan.json on its artifact-repo branch. `get(path)` returns
-    parsed JSON for a GitHub API path, or raw text when the path ends in `?raw`."""
+    parsed JSON for a GitHub API path, or raw text when the path ends in `?raw`. Where the plan lives comes from the
+    workflow's BRANCH_PREFIX, DIR_PREFIX and PLAN_PATH (the project's artifact layout); the defaults are the flat
+    layout: branch feature/INT-n-slug, file sdlc/INT-n-slug/plan.json."""
+    env = env or {}
+    prefix, folder_prefix = env.get("BRANCH_PREFIX") or "feature/", env.get("DIR_PREFIX") or "sdlc/"
+    plan_path = env.get("PLAN_PATH") or "plan.json"
     n = intent_id.split("-")[1]
     branches = [b["name"] for b in get("/branches?per_page=100")]
-    branch = next((b for b in branches if re.match(rf"^feature/INT-{n}-", b)), None)
+    branch = next((b for b in branches if b.startswith(prefix) and re.match(rf"^INT-{n}-", b[len(prefix):])), None)
     if branch is None:
-        raise LookupError(f"no artifact-repo branch feature/INT-{n}-* found")
-    folder = "sdlc/" + branch.removeprefix("feature/")
-    plan = json.loads(get(f"/contents/{folder}/plan.json?ref={branch}&raw"))
-    return [s["id"] for s in plan["stories"]]
+        raise LookupError(f"no artifact-repo branch {prefix}INT-{n}-* found")
+    folder = folder_prefix + branch[len(prefix):]
+    plan = json.loads(get(f"/contents/{folder}/{plan_path}?ref={branch}&raw"))
+    return plan["stories"]
 
 
 def _github_get(repo: str, token: str | None, api: str):
@@ -82,7 +124,8 @@ def run(mode: str, pattern: str | None, env: dict, get=None) -> tuple[list[str],
     if parsed:
         intent_id, story_id = parsed
         get = get or _github_get(env["ARTIFACT_REPO"], env.get("GH_TOKEN"), env.get("GITHUB_API_URL", "https://api.github.com"))
-        sel = select(intent_id, plan_order(intent_id, get), story_id)
+        stories = plan_stories(intent_id, get, env)
+        sel = select(intent_id, [s["id"] for s in stories], story_id, plan_deps(stories))
     excluded = [e["dir"] for e in sel["excluded"]] if sel else []
     if mode == "pytest":
         return excluded, sel
