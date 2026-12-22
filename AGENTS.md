@@ -38,3 +38,16 @@ Stories must not change these unless plan.json marks the story as a contract cha
 - Endpoint: `POST /orders`
 - Endpoint: `POST /orders/{order_id}/cancel`
 <!-- protected-contracts:end INT-6 -->
+
+<!-- protected-contracts:start INT-7 -->
+## Protected contracts (INT-7)
+
+Stories must not change these unless plan.json marks the story as a contract change.
+
+- File: `openapi.yaml`
+- Endpoint: `GET /orders`
+- Endpoint: `GET /orders/summary`
+- Endpoint: `GET /orders/{order_id}`
+- Endpoint: `POST /orders`
+- Endpoint: `POST /orders/{order_id}/cancel`
+<!-- protected-contracts:end INT-7 -->
