@@ -36,8 +36,11 @@ def create_app(store: OrderStore | None = None) -> FastAPI:
     Export its contract and run report tests with the same explicit deployment
     setting. Unset or other values leave the report unregistered and undocumented.
 
-    Sandbox startup (raw-request access logging must be disabled):
-        ORDERS_SYNTHETIC_SANDBOX=1 uvicorn app.main:app --reload --no-access-log
+    Supported sandbox startup (loopback only, access logging disabled in code):
+        python -m app.main
+    This entry point enables the sandbox itself; no server logging flags are needed.
+    Sandbox telemetry retains native duration metrics with route and status,
+    while disabling traces and diagnostic telemetry logs that can contain input.
     Export the sandbox contract with:
         ORDERS_SYNTHETIC_SANDBOX=1 python scripts/export_openapi.py
 
@@ -51,7 +54,11 @@ def create_app(store: OrderStore | None = None) -> FastAPI:
     it, using O(N + K log K) time and O(N + K) space (plus name processing).
     The response limit does not bound scan cost or request rate.
     """
-    app = FastAPI(title="Orders API", version="1.1.0", description="Orders for the demo shop.")
+    sandbox = os.environ.get("ORDERS_SYNTHETIC_SANDBOX") == "1"
+    app = FastAPI(
+        title="Orders API", version="1.1.0", description="Orders for the demo shop.",
+        telemetry={"tracing": False, "logs": False, "metrics": True} if sandbox else None,
+    )
     origins = os.environ.get("ORDERS_UI_ORIGINS", DEFAULT_UI_ORIGINS).split(",")
     app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST"], allow_headers=["*"])
     orders = store if store is not None else OrderStore()
@@ -66,15 +73,17 @@ def create_app(store: OrderStore | None = None) -> FastAPI:
     def order_summary() -> OrderSummary:
         return orders.summary()
 
-    if os.environ.get("ORDERS_SYNTHETIC_SANDBOX") == "1":
+    if sandbox:
         @app.get(
             "/orders/top-customers",
             response_model=Annotated[list[TopCustomer], Field(max_length=50)],
             summary="Rank customers by non-cancelled order value",
             description=(
                 "Read-only report enabled only by ORDERS_SYNTHETIC_SANDBOX=1 in the synthetic-data sandbox; "
-                "disabled by default. Start the sandbox with "
-                "`ORDERS_SYNTHETIC_SANDBOX=1 uvicorn app.main:app --reload --no-access-log`. "
+                "disabled by default. The supported sandbox entry point is `python -m app.main`; "
+                "it enables the report, binds to loopback, and disables raw-request access logging in code. "
+                "Sandbox telemetry preserves native route, status, and duration metrics while disabling "
+                "tracing and diagnostic telemetry logs that could contain request input. "
                 "Before release, the security specialist must verify that sandbox ingress and deployment logs "
                 "also omit query strings; this deployment verification remains pending. Existing telemetry must "
                 "contain only route template, status, and duration, never report rows, customer names, totals, "
@@ -127,4 +136,16 @@ def create_app(store: OrderStore | None = None) -> FastAPI:
     return app
 
 
+def run_sandbox() -> None:
+    """Start the synthetic sandbox with fixed server logging and network settings."""
+    import uvicorn
+
+    os.environ["ORDERS_SYNTHETIC_SANDBOX"] = "1"
+    uvicorn.run(create_app(), host="127.0.0.1", port=8000, access_log=False, proxy_headers=False)
+
+
 app = create_app()
+
+
+if __name__ == "__main__":
+    run_sandbox()

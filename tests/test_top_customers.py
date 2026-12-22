@@ -6,16 +6,19 @@ Run the full suite with the repository's standard command: pytest -q.
 """
 
 import asyncio
+import json
 import logging
+import runpy
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, tzinfo
+from pathlib import Path
 from threading import Event, Lock
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
-from uvicorn import Config
-from uvicorn.protocols.http.h11_impl import H11Protocol
-from uvicorn.server import ServerState
+from opentelemetry import _logs, metrics, trace
+from uvicorn import Server
 
 from app.main import create_app
 from app.models import Order, OrderItem
@@ -189,21 +192,29 @@ def test_US1_AC_1_1_seed_and_generated_order_ids_cannot_shadow_report():
     assert client.get("/orders/top-customers").status_code == 200
 
 
-@pytest.mark.parametrize("query, status", [("limit=1", 200), ("limit=REJECTED_QUERY_SENTINEL", 422)])
-def test_US1_AC_1_1_AC_2_4_sandbox_server_omits_access_logs_for_valid_and_rejected_queries(
-    monkeypatch, caplog, query, status
+@pytest.mark.parametrize("configuration", [None, "0", "1"])
+@pytest.mark.parametrize("query, status", [("limit=%30%31", 200), ("limit=REJECTED_QUERY_SENTINEL", 422)])
+def test_US1_AC_1_1_AC_2_4_sandbox_entry_point_disables_request_logging_and_preserves_metrics(
+    monkeypatch, caplog, configuration, query, status
 ):
-    """Exercise Uvicorn's HTTP protocol without opening a network listener."""
-    assert "uvicorn app.main:app --reload --no-access-log" in create_app.__doc__
+    """Run the entry point and real server configuration, replacing only listener I/O."""
+    if configuration is None:
+        monkeypatch.delenv("ORDERS_SYNTHETIC_SANDBOX", raising=False)
+    else:
+        monkeypatch.setenv("ORDERS_SYNTHETIC_SANDBOX", configuration)
+    monkeypatch.setattr("app.store._seed", lambda: [order(2001, "CUSTOMER_SENTINEL", cents=987654321)])
+    # Observe the existing telemetry providers without adding an exporter dependency.
+    meter_provider = Mock()
+    tracer_provider = Mock()
+    logger_provider = Mock()
+    monkeypatch.setattr(metrics, "get_meter_provider", lambda: meter_provider)
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: tracer_provider)
+    monkeypatch.setattr(_logs, "get_logger_provider", lambda: logger_provider)
+    for name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
+        logger = logging.getLogger(name)
+        for attribute in ("handlers", "propagate", "level", "disabled"):
+            monkeypatch.setattr(logger, attribute, getattr(logger, attribute))
     access_logger = logging.getLogger("uvicorn.access")
-    # Config changes the server logger; restore it after the test.
-    monkeypatch.setattr(access_logger, "handlers", list(access_logger.handlers))
-    monkeypatch.setattr(access_logger, "propagate", access_logger.propagate)
-    caplog.set_level(logging.INFO, logger="uvicorn.access")
-    config = Config(
-        create_app(OrderStore(orders=[order(2001, "CUSTOMER_SENTINEL", cents=987654321)])),
-        access_log=False, log_config=None,
-    )
 
     class MemoryTransport(asyncio.Transport):
         def __init__(self):
@@ -226,9 +237,12 @@ def test_US1_AC_1_1_AC_2_4_sandbox_server_omits_access_logs_for_valid_and_reject
         def resume_reading(self):
             pass
 
-    async def request():
-        protocol = H11Protocol(config, ServerState(), {})
-        assert not protocol.access_log, "The documented server option must disable access logging"
+    async def request(server):
+        server.config.load()
+        assert server.config.host == "127.0.0.1"
+        assert not server.config.proxy_headers
+        protocol = server.config.http_protocol_class(server.config, server.server_state, {})
+        assert not protocol.access_log, "The entry point must disable access logging without caller-supplied flags"
         # Observe any accidental log calls after the protocol reads its configuration.
         access_logger.addHandler(caplog.handler)
         transport = MemoryTransport()
@@ -238,6 +252,33 @@ def test_US1_AC_1_1_AC_2_4_sandbox_server_omits_access_logs_for_valid_and_reject
         )
         await asyncio.wait_for(asyncio.gather(*protocol.tasks), timeout=3)
         assert transport.response.startswith(f"HTTP/1.1 {status} ".encode())
+        body = json.loads(transport.response.split(b"\r\n\r\n", 1)[1])
+        if status == 200:
+            assert body == [{"customer_name": "CUSTOMER_SENTINEL", "order_count": 1, "total_value_cents": 987654321}]
+        else:
+            assert body == {"detail": "limit must be an integer from 1 through 50 inclusive."}
 
-    asyncio.run(request())
+    def serve_in_memory(server, sockets=None):
+        asyncio.run(request(server))
+        server.started = True
+
+    monkeypatch.setattr(Server, "run", serve_in_memory)
+    # Execute the same __main__ guard as `python -m app.main`. The test supplies
+    # neither logging flags nor a replacement Config/uvicorn.run implementation.
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / "app" / "main.py"), run_name="__main__")
     assert not [record for record in caplog.records if record.name.startswith(("uvicorn.access", "app"))]
+    assert all(sentinel not in caplog.text for sentinel in (query, "CUSTOMER_SENTINEL", "987654321"))
+    tracer_provider.get_tracer.assert_not_called()
+    logger_provider.get_logger.assert_not_called()
+    meter = meter_provider.get_meter.return_value
+    meter.create_histogram.assert_called_once()
+    assert meter.create_histogram.call_args.args == ("http.server.request.duration",)
+    histogram = meter.create_histogram.return_value
+    histogram.record.assert_called_once()
+    duration, attributes = histogram.record.call_args.args
+    assert duration >= 0
+    assert attributes["http.route"] == "/orders/top-customers"
+    assert attributes["http.response.status_code"] == status
+    assert set(attributes) == {
+        "url.scheme", "http.request.method", "network.protocol.version", "http.route", "http.response.status_code"
+    }
