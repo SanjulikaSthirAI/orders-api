@@ -79,7 +79,12 @@ paths:
     get:
       summary: Rank customers by non-cancelled order value
       description: Read-only report enabled only by ORDERS_SYNTHETIC_SANDBOX=1 in
-        the synthetic-data sandbox; disabled by default. Cancelled orders are excluded.
+        the synthetic-data sandbox; disabled by default. Start the sandbox with `ORDERS_SYNTHETIC_SANDBOX=1
+        uvicorn app.main:app --reload --no-access-log`. Before release, the security
+        specialist must verify that sandbox ingress and deployment logs also omit
+        query strings; this deployment verification remains pending. Existing telemetry
+        must contain only route template, status, and duration, never report rows,
+        customer names, totals, or raw query values. Cancelled orders are excluded.
         Names group by NFC(NFD(customer_name).casefold()), without trimming or locale
         rules. Display the latest order's original spelling, breaking timestamp ties
         by Unicode code-point order. Rank by descending stored total cents, then ascending

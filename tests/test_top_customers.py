@@ -5,12 +5,17 @@ The boundary tests below independently remove or override that configuration.
 Run the full suite with the repository's standard command: pytest -q.
 """
 
+import asyncio
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, tzinfo
 from threading import Event, Lock
 
 import pytest
 from fastapi.testclient import TestClient
+from uvicorn import Config
+from uvicorn.protocols.http.h11_impl import H11Protocol
+from uvicorn.server import ServerState
 
 from app.main import create_app
 from app.models import Order, OrderItem
@@ -182,3 +187,57 @@ def test_US1_AC_1_1_seed_and_generated_order_ids_cannot_shadow_report():
     assert placed.status_code == 201
     assert placed.json()["id"] == "ORD-1006"
     assert client.get("/orders/top-customers").status_code == 200
+
+
+@pytest.mark.parametrize("query, status", [("limit=1", 200), ("limit=REJECTED_QUERY_SENTINEL", 422)])
+def test_US1_AC_1_1_AC_2_4_sandbox_server_omits_access_logs_for_valid_and_rejected_queries(
+    monkeypatch, caplog, query, status
+):
+    """Exercise Uvicorn's HTTP protocol without opening a network listener."""
+    assert "uvicorn app.main:app --reload --no-access-log" in create_app.__doc__
+    access_logger = logging.getLogger("uvicorn.access")
+    # Config changes the server logger; restore it after the test.
+    monkeypatch.setattr(access_logger, "handlers", list(access_logger.handlers))
+    monkeypatch.setattr(access_logger, "propagate", access_logger.propagate)
+    caplog.set_level(logging.INFO, logger="uvicorn.access")
+    config = Config(
+        create_app(OrderStore(orders=[order(2001, "CUSTOMER_SENTINEL", cents=987654321)])),
+        access_log=False, log_config=None,
+    )
+
+    class MemoryTransport(asyncio.Transport):
+        def __init__(self):
+            super().__init__()
+            self.response = bytearray()
+            self.closed = False
+
+        def write(self, data):
+            self.response.extend(data)
+
+        def is_closing(self):
+            return self.closed
+
+        def close(self):
+            self.closed = True
+
+        def pause_reading(self):
+            pass
+
+        def resume_reading(self):
+            pass
+
+    async def request():
+        protocol = H11Protocol(config, ServerState(), {})
+        assert not protocol.access_log, "The documented server option must disable access logging"
+        # Observe any accidental log calls after the protocol reads its configuration.
+        access_logger.addHandler(caplog.handler)
+        transport = MemoryTransport()
+        protocol.connection_made(transport)
+        protocol.data_received(
+            f"GET /orders/top-customers?{query} HTTP/1.1\r\nHost: sandbox\r\nConnection: close\r\n\r\n".encode()
+        )
+        await asyncio.wait_for(asyncio.gather(*protocol.tasks), timeout=3)
+        assert transport.response.startswith(f"HTTP/1.1 {status} ".encode())
+
+    asyncio.run(request())
+    assert not [record for record in caplog.records if record.name.startswith(("uvicorn.access", "app"))]

@@ -35,6 +35,21 @@ def create_app(store: OrderStore | None = None) -> FastAPI:
 
     Export its contract and run report tests with the same explicit deployment
     setting. Unset or other values leave the report unregistered and undocumented.
+
+    Sandbox startup (raw-request access logging must be disabled):
+        ORDERS_SYNTHETIC_SANDBOX=1 uvicorn app.main:app --reload --no-access-log
+    Export the sandbox contract with:
+        ORDERS_SYNTHETIC_SANDBOX=1 python scripts/export_openapi.py
+
+    Before release, the security specialist must verify that sandbox ingress and
+    deployment logs also omit query strings. Neither configuration is in this
+    checkout, so that verification remains pending. Existing telemetry must use
+    only route template, status, and duration; never report rows, customer names,
+    totals, or raw query values. Contract code-owner approval remains required.
+    Security review must also approve the unauthenticated sandbox exception and
+    scan cost: N orders copied under the writer lock, then K groups ranked outside
+    it, using O(N + K log K) time and O(N + K) space (plus name processing).
+    The response limit does not bound scan cost or request rate.
     """
     app = FastAPI(title="Orders API", version="1.1.0", description="Orders for the demo shop.")
     origins = os.environ.get("ORDERS_UI_ORIGINS", DEFAULT_UI_ORIGINS).split(",")
@@ -58,7 +73,12 @@ def create_app(store: OrderStore | None = None) -> FastAPI:
             summary="Rank customers by non-cancelled order value",
             description=(
                 "Read-only report enabled only by ORDERS_SYNTHETIC_SANDBOX=1 in the synthetic-data sandbox; "
-                "disabled by default. Cancelled orders are excluded. "
+                "disabled by default. Start the sandbox with "
+                "`ORDERS_SYNTHETIC_SANDBOX=1 uvicorn app.main:app --reload --no-access-log`. "
+                "Before release, the security specialist must verify that sandbox ingress and deployment logs "
+                "also omit query strings; this deployment verification remains pending. Existing telemetry must "
+                "contain only route template, status, and duration, never report rows, customer names, totals, "
+                "or raw query values. Cancelled orders are excluded. "
                 "Names group by NFC(NFD(customer_name).casefold()), without trimming or locale rules. "
                 "Display the latest order's original spelling, breaking timestamp ties by Unicode code-point order. "
                 "Rank by descending stored total cents, then ascending grouping key, before applying limit."
