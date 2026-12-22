@@ -112,3 +112,16 @@ class OrderStore:
             cancelled = order.model_copy(update={"status": OrderStatus.cancelled})
             self._orders[order_id] = cancelled
             return cancelled
+
+
+class _SyntheticSandboxStore(OrderStore):
+    """Sandbox provenance: construct only from this module's synthetic seed.
+
+    Deliberately accepts no orders, loaders, or environment configuration. Normal
+    injected OrderStore instances are unverified, even if their contents look like
+    the demo data. The sandbox launcher is the production caller of this source.
+    All data entered through that isolated demo must also be synthetic.
+    """
+
+    def __init__(self):
+        super().__init__()

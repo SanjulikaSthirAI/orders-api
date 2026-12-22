@@ -1,7 +1,7 @@
 """US-1 deployment boundary and edge cases supplementing the locked tests.
 
-The shared test fixture explicitly enables the synthetic sandbox for each test.
-The boundary tests below independently remove or override that configuration.
+Report tests explicitly use a trusted synthetic seed source and startup capability.
+Boundary tests separately exercise the ordinary factory and ASGI entry point.
 Run the full suite with the repository's standard command: pytest -q.
 """
 
@@ -13,16 +13,17 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from threading import Event, Lock
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 from opentelemetry import _logs, metrics, trace
 from uvicorn import Server
 
-from app.main import create_app
+from app.main import _SANDBOX_STARTUP, create_app
 from app.models import Order, OrderItem
-from app.store import OrderStore
+from app.store import OrderStore, _SyntheticSandboxStore
 
 NOW = datetime(2026, 11, 5, 10, tzinfo=UTC)
 ITEM = OrderItem(sku="SYNTHETIC", name="Synthetic item", quantity=1, unit_price_cents=1)
@@ -33,18 +34,23 @@ def order(number, name, cents=100, created=NOW):
                  status="placed", created_at=created)
 
 
-@pytest.mark.parametrize("configuration", [None, "", "0", "true", "yes", "production", " 1", "1 "])
-def test_US1_AC_1_1_default_or_unrecognized_deployment_does_not_register_report(monkeypatch, configuration):
-    if configuration is None:
-        monkeypatch.delenv("ORDERS_SYNTHETIC_SANDBOX", raising=False)
+def synthetic_store(orders=None, clock=lambda: NOW):
+    # Only this test helper substitutes the trusted source with known synthetic
+    # fixtures. Production has no constructor argument for arbitrary seed data.
+    if orders is None:
+        store = _SyntheticSandboxStore()
     else:
-        monkeypatch.setenv("ORDERS_SYNTHETIC_SANDBOX", configuration)
+        with patch("app.store._seed", return_value=orders):
+            store = _SyntheticSandboxStore()
+    store._clock = clock
+    return store
 
-    class NoReportStore(OrderStore):
-        def top_customers(self, limit):
-            pytest.fail("Disabled deployment read customer report data")
 
-    app = create_app(NoReportStore(orders=[order(2001, "Synthetic customer")]))
+def report_app(store):
+    return create_app(store, _sandbox_startup=_SANDBOX_STARTUP)
+
+
+def assert_report_disabled(app):
     assert all(route.path != "/orders/top-customers" for route in app.routes)
     assert "/orders/top-customers" not in app.openapi()["paths"]
     assert "TopCustomer" not in app.openapi()["components"]["schemas"]
@@ -53,14 +59,53 @@ def test_US1_AC_1_1_default_or_unrecognized_deployment_does_not_register_report(
             assert client.get("/orders/top-customers" + query).status_code == 404
 
 
-def test_US1_AC_1_1_explicit_synthetic_sandbox_registers_report_and_preserves_existing_contracts(monkeypatch):
-    store = OrderStore(orders=[order(2001, "Synthetic customer")])
-    monkeypatch.delenv("ORDERS_SYNTHETIC_SANDBOX", raising=False)
+@pytest.mark.parametrize("configuration", [None, "", "0", "1", "true", "yes", "production", " 1", "1 "])
+def test_US1_AC_1_1_ordinary_asgi_entry_point_cannot_enable_report_with_environment(monkeypatch, configuration):
+    if configuration is None:
+        monkeypatch.delenv("ORDERS_SYNTHETIC_SANDBOX", raising=False)
+    else:
+        monkeypatch.setenv("ORDERS_SYNTHETIC_SANDBOX", configuration)
+    # Re-execute the actual module-level app initialization with the flag already
+    # set; inspecting an app imported before the flag was set would miss this bug.
+    namespace = runpy.run_path(str(Path(__file__).resolve().parents[1] / "app" / "main.py"))
+    assert_report_disabled(namespace["app"])
+    assert_report_disabled(create_app(synthetic_store()))
+
+
+@pytest.mark.parametrize("startup", [None, False, True, object()])
+def test_US1_AC_1_1_trusted_synthetic_store_requires_real_sandbox_startup_capability(startup):
+    assert_report_disabled(create_app(synthetic_store(), _sandbox_startup=startup))
+
+
+@pytest.mark.parametrize("source", ["injected-orders", "ordinary-seed", "synthetic-subclass"])
+def test_US1_AC_1_1_unverified_injected_store_cannot_enable_report_even_with_sandbox_startup(monkeypatch, source):
+    monkeypatch.setenv("ORDERS_SYNTHETIC_SANDBOX", "1")
+    if source == "injected-orders":
+        store = OrderStore(orders=[order(2001, "Unverified customer")])
+    elif source == "ordinary-seed":
+        store = OrderStore()
+    else:
+        class UnverifiedSource(_SyntheticSandboxStore):
+            def __init__(self):
+                OrderStore.__init__(self, orders=[order(2001, "Unverified customer")])
+
+        store = UnverifiedSource()
+    monkeypatch.setattr(store, "top_customers", Mock(side_effect=AssertionError("Unverified store report read")))
+    assert_report_disabled(create_app(store, _sandbox_startup=_SANDBOX_STARTUP))
+    store.top_customers.assert_not_called()
+
+
+def test_US1_AC_1_1_synthetic_provenance_cannot_be_supplied_as_arbitrary_constructor_data():
+    with pytest.raises(TypeError):
+        _SyntheticSandboxStore(orders=[order(2001, "Unverified customer")])
+
+
+def test_US1_AC_1_1_explicit_synthetic_sandbox_registers_report_and_preserves_existing_contracts():
+    store = synthetic_store([order(2001, "Synthetic customer")])
     default_app = create_app(store)
     baseline_paths = default_app.openapi()["paths"]
     baseline_schemas = default_app.openapi()["components"]["schemas"]
-    monkeypatch.setenv("ORDERS_SYNTHETIC_SANDBOX", "1")
-    sandbox_app = create_app(store)
+    sandbox_app = report_app(store)
     sandbox_contract = sandbox_app.openapi()
     assert set(sandbox_contract["paths"]) == {*baseline_paths, "/orders/top-customers"}
     for path, operations in baseline_paths.items():
@@ -77,6 +122,11 @@ def test_US1_AC_1_1_explicit_synthetic_sandbox_registers_report_and_preserves_ex
             after = sandbox.get(path)
             assert before.status_code == after.status_code == 200
             assert before.json() == after.json()
+
+
+def test_US1_AC_1_1_AC_2_1_AC_2_2_AC_2_4_trusted_sandbox_contract_matches_published_yaml():
+    published = yaml.safe_load((Path(__file__).resolve().parents[1] / "openapi.yaml").read_text(encoding="utf-8"))
+    assert report_app(synthetic_store()).openapi() == published
 
 
 @pytest.mark.parametrize("configuration", [None, "1"])
@@ -96,16 +146,16 @@ def test_US1_AC_1_1_deployment_configuration_preserves_placement_and_cancellatio
 
 def test_US1_AC_1_1_decomposes_before_casefolding_combining_marks():
     # NFD reorders the acute before ypogegrammeni, which casefold then turns into iota.
-    store = OrderStore(orders=[order(2001, "α\u0345\u0301"), order(2002, "άι")])
-    response = TestClient(create_app(store)).get("/orders/top-customers")
+    store = synthetic_store(orders=[order(2001, "α\u0345\u0301"), order(2002, "άι")])
+    response = TestClient(report_app(store)).get("/orders/top-customers")
     assert response.status_code == 200
     assert response.json() == [{"customer_name": "άι", "order_count": 2, "total_value_cents": 200}]
 
 
 def test_US1_AC_1_1_report_preserves_large_stored_integer_cents_and_next_order_id():
     cents = 2**60 + 1
-    store = OrderStore(orders=[order(2001, "Synthetic customer", cents=cents)], clock=lambda: NOW)
-    client = TestClient(create_app(store))
+    store = synthetic_store(orders=[order(2001, "Synthetic customer", cents=cents)], clock=lambda: NOW)
+    client = TestClient(report_app(store))
     assert client.get("/orders/top-customers").json() == [
         {"customer_name": "Synthetic customer", "order_count": 1, "total_value_cents": cents}
     ]
@@ -125,8 +175,8 @@ def test_US1_AC_1_1_latest_timestamp_compares_instants_during_timezone_fold():
     zone = FoldZone()
     early = datetime(2026, 11, 1, 1, 30, tzinfo=zone, fold=0)
     late = datetime(2026, 11, 1, 1, 30, tzinfo=zone, fold=1)
-    store = OrderStore(orders=[order(2001, "Acme", created=early), order(2002, "acme", created=late)])
-    response = TestClient(create_app(store)).get("/orders/top-customers")
+    store = synthetic_store(orders=[order(2001, "Acme", created=early), order(2002, "acme", created=late)])
+    response = TestClient(report_app(store)).get("/orders/top-customers")
     assert response.status_code == 200
     assert response.json() == [{"customer_name": "acme", "order_count": 2, "total_value_cents": 200}]
 
@@ -135,7 +185,7 @@ def test_US1_AC_1_1_latest_timestamp_compares_instants_during_timezone_fold():
     "limit=1%0A", "limit=1%09", "limit=%001", "limit=1e0", "limit=-1",
     "limit=１", "limit=1&%6cimit=2", "limit=1&limit=", "limit=00051",
 ])
-def test_US1_AC_2_4_rejects_additional_malformed_decoded_values_without_store_access(query):
+def test_US1_AC_2_4_rejects_additional_malformed_decoded_values_without_store_access(query, monkeypatch):
     class UnreadableStore(OrderStore):
         def __init__(self):
             pass
@@ -143,7 +193,8 @@ def test_US1_AC_2_4_rejects_additional_malformed_decoded_values_without_store_ac
         def __getattribute__(self, name):
             pytest.fail(f"Malformed query accessed the store: {name}")
 
-    response = TestClient(create_app(UnreadableStore())).get("/orders/top-customers?" + query)
+    monkeypatch.setattr("app.main._SyntheticSandboxStore", UnreadableStore)
+    response = TestClient(report_app(UnreadableStore())).get("/orders/top-customers?" + query)
     assert response.status_code == 422
     assert response.json() == {"detail": "limit must be an integer from 1 through 50 inclusive."}
 
@@ -167,10 +218,10 @@ class ObservedLock:
     ("POST", "/orders/ORD-2001/cancel", None, 200),
 ])
 def test_US1_AC_1_1_report_snapshot_and_writers_share_consistency_lock(method, path, payload, expected_status):
-    store = OrderStore(orders=[order(2001, "Synthetic customer")], clock=lambda: NOW)
+    store = synthetic_store(orders=[order(2001, "Synthetic customer")], clock=lambda: NOW)
     lock = ObservedLock()
     store._lock = lock
-    client = TestClient(create_app(store))
+    client = TestClient(report_app(store))
     with ThreadPoolExecutor(max_workers=1) as executor:
         lock.lock.acquire()
         try:
@@ -183,9 +234,9 @@ def test_US1_AC_1_1_report_snapshot_and_writers_share_consistency_lock(method, p
 
 
 def test_US1_AC_1_1_seed_and_generated_order_ids_cannot_shadow_report():
-    store = OrderStore(clock=lambda: NOW)
+    store = synthetic_store(clock=lambda: NOW)
     assert all(o.id.startswith("ORD-") and o.id[4:].isascii() and o.id[4:].isdigit() for o in store.list())
-    client = TestClient(create_app(store))
+    client = TestClient(report_app(store))
     placed = client.post("/orders", json={"customer_name": "Synthetic customer", "items": [ITEM.model_dump()]})
     assert placed.status_code == 201
     assert placed.json()["id"] == "ORD-1006"

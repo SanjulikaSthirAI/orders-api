@@ -6,13 +6,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import Field
 
 from app.models import Error, NewOrder, Order, OrderStatus, OrderSummary, TopCustomer
-from app.store import OrderNotCancellable, OrderNotFound, OrderStore
+from app.store import OrderNotCancellable, OrderNotFound, OrderStore, _SyntheticSandboxStore
 
 # The browser UI's origins. Override with ORDERS_UI_ORIGINS (comma-separated) outside local development.
 DEFAULT_UI_ORIGINS = "http://localhost:8080,http://127.0.0.1:8080"
 
 NOT_FOUND = {404: {"model": Error, "description": "No such order"}}
 LIMIT_ERROR = "limit must be an integer from 1 through 50 inclusive."
+
+# Private capability supplied only by the launcher that fixes server logging and
+# network settings. An environment variable cannot establish this boundary.
+_SANDBOX_STARTUP = object()
 
 
 def _top_customers_limit(values: list[str]) -> int:
@@ -30,19 +34,21 @@ def _top_customers_limit(values: list[str]) -> int:
     return limit
 
 
-def create_app(store: OrderStore | None = None) -> FastAPI:
-    """Enable the report only with ORDERS_SYNTHETIC_SANDBOX=1 in a synthetic-data sandbox.
+def create_app(store: OrderStore | None = None, *, _sandbox_startup: object | None = None) -> FastAPI:
+    """The ordinary factory and ASGI entry point never enable the report via env.
 
-    Export its contract and run report tests with the same explicit deployment
-    setting. Unset or other values leave the report unregistered and undocumented.
+    Registration requires both the private sandbox startup capability and the
+    exact synthetic seed source. Arbitrary injected stores and subclasses are
+    unverified and leave the report unregistered and undocumented.
 
     Supported sandbox startup (loopback only, access logging disabled in code):
         python -m app.main
-    This entry point enables the sandbox itself; no server logging flags are needed.
+    This entry point constructs the trusted source and supplies the startup
+    capability itself; no environment setting or server logging flags are needed.
     Sandbox telemetry retains native duration metrics with route and status,
     while disabling traces and diagnostic telemetry logs that can contain input.
-    Export the sandbox contract with:
-        ORDERS_SYNTHETIC_SANDBOX=1 python scripts/export_openapi.py
+    The published contract describes this explicitly configured sandbox, while
+    the ordinary app exposes only the five existing operations.
 
     Before release, the security specialist must verify that sandbox ingress and
     deployment logs also omit query strings. Neither configuration is in this
@@ -54,14 +60,14 @@ def create_app(store: OrderStore | None = None) -> FastAPI:
     it, using O(N + K log K) time and O(N + K) space (plus name processing).
     The response limit does not bound scan cost or request rate.
     """
-    sandbox = os.environ.get("ORDERS_SYNTHETIC_SANDBOX") == "1"
+    orders = store if store is not None else OrderStore()
+    sandbox = _sandbox_startup is _SANDBOX_STARTUP and type(orders) is _SyntheticSandboxStore
     app = FastAPI(
         title="Orders API", version="1.1.0", description="Orders for the demo shop.",
         telemetry={"tracing": False, "logs": False, "metrics": True} if sandbox else None,
     )
     origins = os.environ.get("ORDERS_UI_ORIGINS", DEFAULT_UI_ORIGINS).split(",")
     app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST"], allow_headers=["*"])
-    orders = store if store is not None else OrderStore()
 
     @app.get("/orders", response_model=list[Order], summary="List orders, newest first")
     def list_orders(
@@ -79,9 +85,11 @@ def create_app(store: OrderStore | None = None) -> FastAPI:
             response_model=Annotated[list[TopCustomer], Field(max_length=50)],
             summary="Rank customers by non-cancelled order value",
             description=(
-                "Read-only report enabled only by ORDERS_SYNTHETIC_SANDBOX=1 in the synthetic-data sandbox; "
-                "disabled by default. The supported sandbox entry point is `python -m app.main`; "
-                "it enables the report, binds to loopback, and disables raw-request access logging in code. "
+                "Read-only report registered only with the trusted synthetic seed source and sandbox startup boundary; "
+                "environment flags and unverified injected stores cannot enable it. "
+                "The supported sandbox entry point is `python -m app.main`; it constructs that source, "
+                "binds to loopback, and disables raw-request access logging in code. "
+                "The ordinary ASGI entry point does not expose this report. "
                 "Sandbox telemetry preserves native route, status, and duration metrics while disabling "
                 "tracing and diagnostic telemetry logs that could contain request input. "
                 "Before release, the security specialist must verify that sandbox ingress and deployment logs "
@@ -140,8 +148,8 @@ def run_sandbox() -> None:
     """Start the synthetic sandbox with fixed server logging and network settings."""
     import uvicorn
 
-    os.environ["ORDERS_SYNTHETIC_SANDBOX"] = "1"
-    uvicorn.run(create_app(), host="127.0.0.1", port=8000, access_log=False, proxy_headers=False)
+    sandbox_app = create_app(_SyntheticSandboxStore(), _sandbox_startup=_SANDBOX_STARTUP)
+    uvicorn.run(sandbox_app, host="127.0.0.1", port=8000, access_log=False, proxy_headers=False)
 
 
 app = create_app()

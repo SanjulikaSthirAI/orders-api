@@ -78,20 +78,21 @@ paths:
   /orders/top-customers:
     get:
       summary: Rank customers by non-cancelled order value
-      description: Read-only report enabled only by ORDERS_SYNTHETIC_SANDBOX=1 in
-        the synthetic-data sandbox; disabled by default. The supported sandbox entry
-        point is `python -m app.main`; it enables the report, binds to loopback, and
-        disables raw-request access logging in code. Sandbox telemetry preserves native
-        route, status, and duration metrics while disabling tracing and diagnostic
-        telemetry logs that could contain request input. Before release, the security
-        specialist must verify that sandbox ingress and deployment logs also omit
-        query strings; this deployment verification remains pending. Existing telemetry
-        must contain only route template, status, and duration, never report rows,
-        customer names, totals, or raw query values. Cancelled orders are excluded.
-        Names group by NFC(NFD(customer_name).casefold()), without trimming or locale
-        rules. Display the latest order's original spelling, breaking timestamp ties
-        by Unicode code-point order. Rank by descending stored total cents, then ascending
-        grouping key, before applying limit.
+      description: Read-only report registered only with the trusted synthetic seed
+        source and sandbox startup boundary; environment flags and unverified injected
+        stores cannot enable it. The supported sandbox entry point is `python -m app.main`;
+        it constructs that source, binds to loopback, and disables raw-request access
+        logging in code. The ordinary ASGI entry point does not expose this report.
+        Sandbox telemetry preserves native route, status, and duration metrics while
+        disabling tracing and diagnostic telemetry logs that could contain request
+        input. Before release, the security specialist must verify that sandbox ingress
+        and deployment logs also omit query strings; this deployment verification
+        remains pending. Existing telemetry must contain only route template, status,
+        and duration, never report rows, customer names, totals, or raw query values.
+        Cancelled orders are excluded. Names group by NFC(NFD(customer_name).casefold()),
+        without trimming or locale rules. Display the latest order's original spelling,
+        breaking timestamp ties by Unicode code-point order. Rank by descending stored
+        total cents, then ascending grouping key, before applying limit.
       operationId: top_customers_orders_top_customers_get
       responses:
         '200':
